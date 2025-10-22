@@ -1,0 +1,170 @@
+---
+# --- Detect OS version to handle Amazon Linux 2 vs 2023 ---
+- name: Gather OS info
+  ansible.builtin.setup:
+    filter: ansible_distribution_major_version
+  register: os_info
+
+- name: Set package manager fact
+  set_fact:
+    pkg_mgr: "{{ 'yum' if os_info.ansible_facts.ansible_distribution_major_version == '2' else 'dnf' }}"
+
+# --- Install prerequisites ---
+- name: Ensure required packages are installed
+  become: yes
+  ansible.builtin.package:
+    name:
+      - git
+      - python3
+      - mariadb-server
+      - python3-pip
+    state: present
+
+- name: Install PyMySQL for Ansible MySQL modules
+  become: yes
+  pip:
+    name: PyMySQL
+    executable: pip3
+
+
+# --- Check if MariaDB is running ---
+- name: Gather service facts
+  ansible.builtin.service_facts:
+
+- name: Remove stale MariaDB socket
+  become: yes
+  ansible.builtin.file:
+    path: /var/lib/mysql/mysql.sock
+    state: absent
+  when: "'mariadb.service' not in ansible_facts.services or ansible_facts.services['mariadb.service'].state != 'running'"
+
+- name: Kill lingering MySQL/MariaDB processes
+  become: yes
+  shell: |
+    pgrep -f 'mysql|mysqld' | xargs --no-run-if-empty kill -9
+  ignore_errors: true
+
+- name: Enable and start MariaDB
+  become: yes
+  ansible.builtin.service:
+    name: mariadb
+    state: started
+    enabled: yes
+
+- name: Wait for MariaDB socket
+  become: yes
+  ansible.builtin.wait_for:
+    path: /var/lib/mysql/mysql.sock
+    state: present
+    timeout: 30
+
+# --- Disable unix_socket authentication and set root password ---
+- name: Ensure root password is set
+  become: yes
+  shell: |
+    mysql -u root <<EOF
+    USE mysql;
+    UPDATE user SET password=PASSWORD('{{ mysql_root_password }}') WHERE User='root';
+    FLUSH PRIVILEGES;
+    EOF
+  args:
+    executable: /bin/bash
+
+- name: Create /root/.my.cnf with MySQL root credentials
+  become: yes
+  ansible.builtin.copy:
+    dest: /root/.my.cnf
+    content: |
+      [client]
+      user=root
+      password={{ mysql_root_password }}
+    owner: root
+    group: root
+    mode: '0600'
+
+# --- Grant DB access to web VM ---
+- name: Grant DB access to web VM
+  become: yes
+  mysql_user:
+    name: root
+    host: "{{ hostvars[groups['web'][0]].inventory_hostname }}"
+    password: "{{ mysql_root_password }}"
+    priv: "*.*:ALL"
+    state: present
+
+
+# --- Clean and clone EpicBook repo ---
+- name: Remove existing EpicBook directory
+  become: yes
+  ansible.builtin.file:
+    path: "{{ app_path }}"
+    state: absent
+
+- name: Clone EpicBook repo
+  become: yes
+  ansible.builtin.git:
+    repo: "{{ epicbook_repo }}"
+    dest: "{{ app_path }}"
+    version: main
+
+# --- Drop and recreate DB ---
+- name: Drop existing bookstore database
+  shell: mysql -uroot -p{{ mysql_root_password }} -e "DROP DATABASE IF EXISTS bookstore;"
+  become: yes
+
+- name: Recreate bookstore database
+  shell: mysql -uroot -p{{ mysql_root_password }} -e "CREATE DATABASE bookstore;"
+  become: yes
+
+# --- Patch schema file to fix timestamp issues ---
+- name: Patch schema file for createdAt and updatedAt
+  shell: |
+    sed -i -E "s/`createdAt` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP/`createdAt` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP/g" {{ app_path }}/db/BuyTheBook_Schema.sql
+    sed -i -E "s/`updatedAt` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP/`updatedAt` TIMESTAMP NOT NULL/g" {{ app_path }}/db/BuyTheBook_Schema.sql
+    sed -i -E "s/DEFAULT CURRENT_TIMESTAMP//g" {{ app_path }}/db/BuyTheBook_Schema.sql
+    sed -i -E "s/ON UPDATE CURRENT_TIMESTAMP//g" {{ app_path }}/db/BuyTheBook_Schema.sql
+  become: yes
+
+# --- Import patched schema ---
+- name: Import DB schema
+  shell: mysql -uroot -p{{ mysql_root_password }} bookstore < {{ app_path }}/db/BuyTheBook_Schema.sql
+  become: yes
+
+# --- Confirm schema import worked ---
+- name: Check if Author table exists
+  shell: |
+    mysql -uroot -p{{ mysql_root_password }} -e "USE bookstore; SHOW TABLES LIKE 'Author';"
+  register: author_table_check
+  become: yes
+
+- name: Fail if Author table is missing
+  fail:
+    msg: "Author table not found. Schema may not have imported correctly."
+  when: author_table_check.stdout_lines | length == 0
+
+# --- Import DB seed files ---
+- name: Import author seed data
+  shell: mysql -uroot -p{{ mysql_root_password }} bookstore < {{ app_path }}/db/author_seed.sql
+  become: yes
+
+- name: Import books seed data
+  shell: mysql -uroot -p{{ mysql_root_password }} bookstore < {{ app_path }}/db/books_seed.sql
+  become: yes
+
+- name: Gather facts for web host
+  setup:
+  delegate_to: "{{ item }}"
+  loop: "{{ groups['web'] }}"
+  run_once: true
+
+- name: Allow remote MySQL access for web host
+  become: yes
+  community.mysql.mysql_user:
+    name: root
+    host: "{{ item }}"
+    password: "{{ mysql_root_password }}"
+    priv: "bookstore.*:ALL"
+    state: present
+  loop: "{{ groups['web'] }}"
+  when: "'web' in groups"
+

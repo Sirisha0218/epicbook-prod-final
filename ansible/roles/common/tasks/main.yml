@@ -1,19 +1,30 @@
-- name: Update all packages
-  dnf:
-    name: '*'
-    state: latest
+- name: Bootstrap python3 and dnf compatibility on Amazon Linux 2
+  raw: |
+    if command -v yum &>/dev/null; then
+      sudo yum install -y python3
+      sudo yum install -y python3-pip
+    fi
   become: yes
 
+- name: Set Python 3 as interpreter for subsequent tasks
+  set_fact:
+    ansible_python_interpreter: /usr/bin/python3
+
+
+- name: Update all packages
+  yum:
+    name: '*'
+    state: latest
+
 - name: Install essential packages
-  dnf:
+  yum:
     name:
-      - git
       - wget
       - tar
       - unzip
-      - gcc
       - make
-      - policycoreutils-python-utils
-      - firewalld
+      - "{{ 'policycoreutils-python-utils' if ansible_facts['distribution_major_version'] | int >= 2023 else 'policycoreutils-python' }}"
     state: present
+  ignore_errors: yes
   become: yes
+

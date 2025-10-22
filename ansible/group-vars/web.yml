@@ -1,4 +1,0 @@
-nginx_port: 80
-# epicbook_repo: https://github.com/pravinmishraaws/theepicbook.git #app_path: /var/www/epicbook
-node_version: 20
-mariadb_module: "mariadb:10.11"

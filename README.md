@@ -1,166 +1,142 @@
-# 🚀 EpicBook Deployment on AWS using Terraform & Ansible
+# 📚 EpicBook Production Deployment
 
-This project demonstrates end-to-end deployment of a **Node.js web application (EpicBook)** on **AWS EC2**, fully automated using **Terraform** for infrastructure provisioning and **Ansible** for configuration management.
-
----
-
-## 🧩 Project Overview
-
-We automated the setup of a production-ready environment for a sample Node.js app — **EpicBook**, a mini online bookstore — using modern DevOps tools.
-
-**Tools & Technologies Used**
-- **AWS EC2** – virtual servers in the cloud  
-- **Terraform** – infrastructure as code (IaC) for provisioning resources  
-- **Ansible** – configuration management and application deployment  
-- **Amazon Linux 2023** – base OS image  
-- **MariaDB 10.5** – relational database  
-- **Node.js 20 (via NVM)** – runtime for the EpicBook app  
+This project automates the end-to-end deployment of the EpicBook web application using separate **Web** and **Database** VMs on AWS. It leverages **Terraform** for infrastructure provisioning and **Ansible** for software configuration and application deployment.
 
 ---
 
-## 🏗️ Architecture Overview
+## 🚀 Project Overview
 
-1. **Terraform** provisions:
-   - EC2 instance (Amazon Linux 2023)
-   - Security group allowing SSH (22) and HTTP (3000)
-   - Key pair for SSH access
-
-2. **Ansible** configures:
-   - Python 3.9 and dependencies
-   - Installs NVM and Node.js 20
-   - Installs and configures MariaDB
-   - Clones the EpicBook app from GitHub
-   - Seeds the database
-   - Sets up a systemd service to keep the app running automatically
+- **App**: EpicBook — a Node.js + MySQL MVC web application
+- **Infrastructure**: 2 EC2 instances (Web + DB) on AWS
+- **Provisioning**: Terraform
+- **Configuration Management**: Ansible
+- **AMI Strategy**:
+  - Web VM: Amazon Linux 2023
+  - DB VM: Amazon Linux 2
 
 ---
 
-## ⚙️ Prerequisites
+## 🧱 Architecture
 
-Before you start, ensure you have:
-- AWS account and IAM credentials configured (`aws configure`)
-- Terraform >= 1.6 installed  
-- Ansible >= 2.16 installed  
-- SSH key (used by Terraform to access the EC2 instance)
+Web VM (EC2) - Amazon Linux 2023, Node.js + Nginx, EpicBook App
+DB VM (EC2) - Amazon Linux 2, MariaDB Server, MySQL Schema + Data
+
 
 ---
 
-## 🚀 Step-by-Step Setup
+## 📦 Components
 
-### 1️⃣ Clone this repository
-```bash
-git clone https://github.com/<your-username>/epicbook-prod.git
-cd epicbook-prod
-2️⃣ Provision Infrastructure using Terraform
-bash
-Copy code
+### 1. Terraform (in `/terraform`)
+- Provisions:
+  - VPC, Subnets, Route Tables
+  - Security Groups (Web ↔ DB access)
+  - EC2 Instances:
+    - Web VM (Amazon Linux 2023)
+    - DB VM (Amazon Linux 2)
+- Outputs:
+  - Web VM Public IP
+  - DB VM Private IP
+
+### 2. Ansible (in `/ansible`)
+- Configures:
+  - **Web VM**:
+    - Installs Node.js via NVM
+    - Deploys EpicBook app from GitHub
+    - Installs and configures Nginx as a reverse proxy
+    - Creates a systemd service for app auto-start
+  - **DB VM**:
+    - Installs and configures MariaDB
+    - Creates `bookstore` database
+    - Imports schema and seed data
+    - Grants remote access to Web VM
+- Uses `community.mysql` collection for DB user management
+
+---
+
+## 🛠️ Prerequisites
+
+- AWS CLI configured with appropriate IAM permissions
+- Terraform ≥ 1.5
+- Ansible ≥ 2.14
+- Python 3 + pip
+- SSH key pair for EC2 access
+- Ansible Galaxy collection:
+  ```bash
+  ansible-galaxy collection install -r requirements.yml
+
+Directory Structure
+epicbook-prod/
+├── terraform/                # Terraform infrastructure code
+├── ansible/                  # Ansible roles and playbooks
+│   ├── roles/
+│   ├── site.yml
+│   └── requirements.yml
+├── inventory/                # Ansible inventory file
+├── deploy.sh                 # Wrapper script to install collections and run playbook
+└── README.md                 # You're here!
+
+**Please note:**
+We need to run the below after running the Terraform main.tf file and before running the ansible playbook (after updating the inventory file).
+cd epicbook-prod/ansible
+bash deploy.sh
+
+⚙️ Deployment Steps
+1. Provision Infrastructure
 cd terraform
 terraform init
-terraform apply -auto-approve
-This creates:
+terraform apply
 
-EC2 instance
+Take note of the output IPs for the Web and DB VMs.
 
-Security group
+2. Update Ansible Inventory
+Edit inventory/hosts:
+[web]
+<web_public_ip>
 
-Key pair
+[db]
+<db_private_ip>
 
-Once deployed, note the public IP of your EC2 instance.
+3. Deploy Application
+cd epicbook-prod/ansible
+bash deploy.sh
 
-3️⃣ Deploy the Application using Ansible
-bash
-Copy code
-cd ../ansible
-ansible-playbook -i inventory.ini playbook.yml
-The playbook will:
+This will:
 
-Install Python, Node.js 20, and MariaDB
+Install required Ansible collections
+Run the full playbook to configure both VMs
+Deploy and start the EpicBook app
 
-Clone EpicBook from GitHub
+🌐 Access the App
+Once deployed, open your browser and visit:
+http://<web_public_ip>
+EpicBook homepage should be served via Nginx.
 
-Initialize database schema and seed data
+🧪 Health Checks
+App should be listening on port 8080 internally
 
-Create and start a systemd service for the app
+Nginx should be running on port 80
 
-🧠 Common Issues & Debugging
-🔸 1. dnf python module not found
-Fix: Ensure your instance uses Amazon Linux 2023 (supports DNF with Python 3.9+).
+MySQL should be accessible from the Web VM on port 3306
 
-Update Terraform:
+🧰 Troubleshooting Tips
+If you see a 502 Bad Gateway:
 
-hcl
-Copy code
-ami = "ami-0dfcb1ef8550277af"  # Amazon Linux 2023
-🔸 2. nvm: command not found or 404 error
-Cause: Old NVM version link (v0.39.8) deprecated.
+Ensure the app is running (sudo systemctl status epicbook)
 
-Fix: Use latest version:
+Check that the DB host allows remote connections from the Web VM
 
-bash
-Copy code
-curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash
-🔸 3. Disk space error during MariaDB installation
-Fix: Increase root volume size in Terraform:
+Use journalctl -u epicbook to view app logs
 
-hcl
-Copy code
-root_block_device {
-  volume_size = 20
-  volume_type = "gp3"
-}
-🧾 Folder Structure
-css
-Copy code
-epicbook-prod/
-├── terraform/
-│   ├── main.tf
-│   ├── variables.tf
-│   └── outputs.tf
-│
-├── ansible/
-│   ├── inventory.ini
-│   ├── playbook.yml
-│   └── roles/
-│       └── epicbook/
-│           └── tasks/main.yml
-│
-└── README.md
-✅ Verification
-After the playbook completes:
+Use curl http://localhost:8080 on the Web VM to test app response
 
-SSH into the instance:
+📌 Notes
+The Web and DB VMs use different AMIs to simulate real-world heterogeneity:
 
-bash
-Copy code
-ssh -i epicbook-key.pem ec2-user@<EC2_PUBLIC_IP>
-Check the running service:
+Web: Amazon Linux 2023 (for modern Node.js support)
 
-bash
-Copy code
-sudo systemctl status epicbook
-Visit the app in your browser:
+DB: Amazon Linux 2 (for MariaDB compatibility)
 
-cpp
-Copy code
-http://<EC2_PUBLIC_IP>:3000
-You should see the EpicBook homepage 🎉
+The playbook handles all software installation, configuration, and service management
 
-🧹 Cleanup
-When you’re done, destroy all AWS resources:
+Remote DB access is granted automatically using Ansible’s community.mysql collection
 
-bash
-Copy code
-cd terraform
-terraform destroy -auto-approve
-📚 Key Learnings
-Integrated Terraform + Ansible workflow for seamless provisioning and deployment
-
-Debugged version issues with NVM and Node.js installation
-
-Learned to manage systemd services for Node.js apps
-
-Improved understanding of cloud automation pipelines
-
-🙌 Credits
-Project inspired by the DevOps Cohort assignments.
-Base application: TheEpicBook

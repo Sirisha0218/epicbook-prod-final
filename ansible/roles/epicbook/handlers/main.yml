@@ -1,0 +1,8 @@
+- name: Reload systemd
+  command: systemctl daemon-reload
+
+- name: Reload systemd
+  service:
+    name: epicbook
+    state: restarted
+  listen: Reload systemd

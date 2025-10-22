@@ -1,18 +1,32 @@
+- name: Setup DB VM and share DB IP
+  hosts: db
+  gather_facts: yes
+  tasks:
+    - name: Add DB IP to virtual host
+      add_host:
+        name: db_info
+        db_private_ip: "{{ ansible_default_ipv4.address }}"
+      run_once: true
+      delegate_to: "{{ inventory_hostname }}"
+    - name: Include DB role
+      include_role:
+        name: db
 
-- name: Prepare system
-  hosts: web
+- name: Prepare DB host
+  hosts: db
   become: yes
   roles:
     - common
+    - db
 
-- name: Install and configure Nginx
+- name: Prepare web host
   hosts: web
   become: yes
+  vars:
+    db_user: root
+    db_password: demo1234
   roles:
+    - common
     - nginx
-
-- name: Deploy EpicBook app
-  hosts: web
-  become: yes
-  roles:
     - epicbook
+

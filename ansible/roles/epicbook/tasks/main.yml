@@ -1,84 +1,114 @@
+---
+- name: Ensure git is installed on web VM
+  become: yes
+  ansible.builtin.package:
+    name: git
+    state: present
+
 - name: Clone EpicBook repository
   git:
-    repo: "https://github.com/pravinmishraaws/theepicbook.git"
-    dest: /var/www/epicbook
+    repo: "{{ epicbook_repo }}"
+    dest: "{{ app_path }}"
     version: main
     force: yes
-  become: yes
+    accept_hostkey: yes
 
-- name: Ensure Node.js 20 via NVM is installed
+- name: Ensure correct ownership of app folder
+  file:
+    path: "{{ app_path }}"
+    state: directory
+    owner: ec2-user
+    group: ec2-user
+    recurse: yes
+
+- name: Gather facts for DB host
+  setup:
+  delegate_to: "{{ groups['db'][0] }}"
+  run_once: true
+
+
+- name: Debug config file presence
+  stat:
+    path: "{{ app_path }}/config/config.json"
+  register: config_file
+
+- name: Fail if config file is missing
+  fail:
+    msg: "EpicBook config.json not found at {{ app_path }}/config/config.json"
+  when: not config_file.stat.exists
+
+- name: Debug DB host IPs
+  debug:
+    var: hostvars[groups["db"][0]].ansible_all_ipv4_addresses
+
+
+- name: Update DB host in EpicBook config (development block only)
+  become: yes
+  ansible.builtin.replace:
+    path: "{{ app_path }}/config/config.json"
+    regexp: '"host":\s*"127\.0\.0\.1"'
+    replace: '"host": "{{ hostvars["db_info"].db_private_ip }}"'
+
+
+- name: Show updated config.json
+  become: yes
+  ansible.builtin.shell: cat {{ app_path }}/config/config.json
+  register: config_output
+
+- name: Debug config.json content
+  debug:
+    var: config_output.stdout
+
+
+- name: Debug DB host IP
+  debug:
+    var: hostvars[groups["db"][0]].ansible_all_ipv4_addresses[0]
+
+# THEN INSTALL MYSQL CLIENT (OPTIONAL)
+- name: Install MySQL client
+  become: yes
+  shell: |
+    wget https://dev.mysql.com/get/mysql80-community-release-el9-1.noarch.rpm
+    dnf install -y mysql80-community-release-el9-1.noarch.rpm
+    rpm --import https://repo.mysql.com/RPM-GPG-KEY-mysql-2023
+    dnf install -y mysql-community-client
+  args:
+    executable: /bin/bash
+
+
+- name: Install NVM and Node.js (as ec2-user)
   become: yes
   become_user: ec2-user
   shell: |
     export NVM_DIR="$HOME/.nvm"
-    # Install NVM if not present
-    if [ ! -s "$NVM_DIR/nvm.sh" ]; then
-      curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash
+    if [ ! -d "$NVM_DIR" ]; then
+      curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash
     fi
-    # Load NVM
     [ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"
-    # Install Node 20 if not already installed
-    if ! nvm list | grep -q "v20"; then
-      nvm install 20
-      nvm alias default 20
+    if ! command -v node >/dev/null 2>&1 || ! node -v | grep -q "v{{ node_version }}"; then
+      nvm install {{ node_version }}
+      nvm alias default {{ node_version }}
     fi
     node -v
     npm -v
   args:
     executable: /bin/bash
 
-
-- name: Install MariaDB 10.5 server
-  dnf:
-    name: mariadb105-server
-    state: present
+- name: npm install (app deps) as ec2-user
   become: yes
-
-- name: Start and enable MariaDB
-  systemd:
-    name: mariadb
-    state: started
-    enabled: yes
-  become: yes
-
-- name: Install Python 3 and pip
-  dnf:
-    name:
-      - python3
-      - python3-pip
-    state: present
-  become: yes
-
-- name: Install PyMySQL
-  pip:
-    name: PyMySQL
-    executable: pip3
-  become: yes
-
-- name: Drop bookstore database if it exists
-  shell: "mysql -u root -pdemo1234 -e 'DROP DATABASE IF EXISTS bookstore;'"
-  become: yes
-
-- name: Create bookstore database
-  shell: "mysql -u root -pdemo1234 -e 'CREATE DATABASE bookstore;'"
-  become: yes
-
-- name: Run DB schema
-  shell: "mysql -u root -pdemo1234 bookstore < /var/www/epicbook/db/BuyTheBook_Schema.sql"
-  become: yes
-
-- name: Run DB seeds
-  shell: "mysql -u root -pdemo1234 bookstore < {{ item }}"
-  loop:
-    - /var/www/epicbook/db/author_seed.sql
-    - /var/www/epicbook/db/books_seed.sql
-  become: yes
-
-- name: Install Node.js dependencies
+  become_user: ec2-user
   npm:
-    path: /var/www/epicbook
+    path: "{{ app_path }}"
     state: present
-  become: yes
+  environment:
+    HOME: "/home/ec2-user"
+
+# --- Removed SQL file copy task since DB host already handles this ---
+
+- name: Show all available variables
+  debug:
+    var: vars
+
 
 - name: Create EpicBook start wrapper script
   copy:
@@ -88,15 +118,23 @@
     group: ec2-user
     content: |
       #!/bin/bash
-      export NVM_DIR="$HOME/.nvm"
+      export NVM_DIR="/home/ec2-user/.nvm"
       [ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"
-      cd /var/www/epicbook
-      npm start
-  become: yes
+      nvm use {{ node_version }}
+      export PORT=8080
+      export DB_HOST={{ hostvars['db_info'].db_private_ip }}
+      export DB_USER={{ db_user }}
+      export DB_PASS={{ db_password }}
+      cd {{ app_path }}
+      exec npm start
+  notify: Reload systemd
+
 
 - name: Create systemd service file for EpicBook
   copy:
     dest: /etc/systemd/system/epicbook.service
+    owner: root
+    mode: '0644'
     content: |
       [Unit]
       Description=EpicBook Node.js App
@@ -105,23 +143,30 @@
       [Service]
       Type=simple
       User=ec2-user
-      WorkingDirectory=/var/www/epicbook
+      WorkingDirectory={{ app_path }}
       ExecStart=/home/ec2-user/start-epicbook.sh
       Restart=on-failure
       Environment=NODE_ENV=development
 
       [Install]
       WantedBy=multi-user.target
-  become: yes
+  notify: Reload systemd
 
-- name: Reload systemd daemon
-  systemd:
-    daemon_reload: yes
-  become: yes
-
-- name: Enable and start EpicBook service
+- name: Ensure service enabled and started
   systemd:
     name: epicbook
     enabled: yes
     state: started
+
+- name: Ensure lsof is installed
   become: yes
+  package:
+    name: lsof
+    state: present
+
+
+- name: Check if EpicBook is listening on port 8080
+  shell: "lsof -i :8080"
+  register: epicbook_port
+  failed_when: epicbook_port.stdout == ""
+  changed_when: false
